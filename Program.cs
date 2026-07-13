@@ -1,5 +1,7 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Forms;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -7,7 +9,7 @@ class NoiseProvider : ISampleProvider
 {
     private readonly Random _rng = new Random();
     public WaveFormat WaveFormat { get; }
-    public float Amplitude { get; set; } = 0.0001f;
+    public float Amplitude { get; set; } = 0.00001f;
 
     public NoiseProvider(int sampleRate, int channels)
     {
@@ -22,17 +24,22 @@ class NoiseProvider : ISampleProvider
     }
 }
 
-class Program
+class KeepAliveService
 {
-    const string DeviceNameMatch = "Speakers (FiiO Q series)";
     const int RefreshSeconds = 8;
-
     const int RetryMilliseconds = 300;
 
-    static void Main()
+    private volatile bool _running = true;
+    private volatile string _status = "starting...";
+    public string Status => _status;
+
+    public event Action<string>? StatusChanged;
+
+    public void Stop() => _running = false;
+
+    public void Run()
     {
-        Console.WriteLine("DAC keep-alive noise service starting...");
-        while (true)
+        while (_running)
         {
             try
             {
@@ -40,24 +47,32 @@ class Program
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[error] {ex.GetType().Name}: {ex.Message}");
+                SetStatus(DescribeException(ex));
             }
             Thread.Sleep(RetryMilliseconds);
         }
     }
 
-    static MMDevice FindDevice()
+    private void SetStatus(string s)
+    {
+        _status = s;
+        StatusChanged?.Invoke(s);
+    }
+
+    private static string DescribeException(Exception ex)
+    {
+        if (ex is COMException)
+            return "device busy";
+        return ex.GetType().Name;
+    }
+
+    private MMDevice FindDevice()
     {
         var enumerator = new MMDeviceEnumerator();
-        foreach (var dev in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-        {
-            if (dev.FriendlyName.IndexOf(DeviceNameMatch, StringComparison.OrdinalIgnoreCase) >= 0)
-                return dev;
-        }
         return enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
     }
 
-    static void RunOnce()
+    private void RunOnce()
     {
         using var device = FindDevice();
         var mix = device.AudioClient.MixFormat;
@@ -66,7 +81,7 @@ class Program
         using var wasapi = new WasapiOut(device, AudioClientShareMode.Shared, true, 50);
 
         var stopSignal = new ManualResetEventSlim(false);
-        Exception failure = null;
+        Exception? failure = null;
 
         wasapi.PlaybackStopped += (s, e) =>
         {
@@ -76,19 +91,82 @@ class Program
 
         wasapi.Init(noise);
         wasapi.Play();
-        Console.WriteLine($"[ok] streaming to '{device.FriendlyName}'");
+        SetStatus($"streaming: {device.FriendlyName}");
+
         bool signaled = stopSignal.Wait(TimeSpan.FromSeconds(RefreshSeconds));
+
+        if (!_running)
+        {
+            wasapi.Stop();
+            return;
+        }
 
         if (signaled)
         {
-            Console.WriteLine(failure != null
-                ? $"[stopped] {failure.Message} -- rebuilding"
-                : "[stopped] playback ended -- rebuilding");
+            SetStatus(failure != null ? $"rebuilding ({DescribeException(failure)})" : "rebuilding");
         }
         else
         {
-            Console.WriteLine("[refresh] periodic rebuild");
+            SetStatus("periodic refresh");
             wasapi.Stop();
         }
     }
+}
+
+static class TrayApp
+{
+    [STAThread]
+    static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+
+        var service = new KeepAliveService();
+
+        using var trayIcon = new NotifyIcon
+        {
+            Icon = System.Drawing.SystemIcons.Application,
+            Visible = true,
+            Text = "DAC keep-alive: starting..."
+        };
+
+        var statusItem = new ToolStripMenuItem("starting...") { Enabled = false };
+        var exitItem = new ToolStripMenuItem("Exit");
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(statusItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(exitItem);
+        trayIcon.ContextMenuStrip = menu;
+
+        service.StatusChanged += status =>
+        {
+            if (trayIcon.ContextMenuStrip?.InvokeRequired == true)
+            {
+                trayIcon.ContextMenuStrip.Invoke(() =>
+                {
+                    statusItem.Text = status;
+                    trayIcon.Text = Truncate($"DAC keep-alive: {status}", 63);
+                });
+            }
+            else
+            {
+                statusItem.Text = status;
+                trayIcon.Text = Truncate($"DAC keep-alive: {status}", 63);
+            }
+        };
+
+        exitItem.Click += (s, e) =>
+        {
+            service.Stop();
+            trayIcon.Visible = false;
+            Application.Exit();
+        };
+
+        var workerThread = new Thread(service.Run) { IsBackground = true };
+        workerThread.Start();
+
+        Application.Run();
+    }
+
+    static string Truncate(string s, int max) => s.Length <= max ? s : s.Substring(0, max);
 }
