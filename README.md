@@ -15,20 +15,26 @@ than silently staying dead.
 
 Until FiiO updates the firmware, this is the only workaround (that I know of) that'd
 eliminate the fading audio issue. As of Firmware V4.4 of the BTR15, the issue still
-isnt fixed, despite the Streaming setting set to "Always On."
+isnt fixed, despite the Streaming setting set to "Always On" in the FiiO Control
+Panel.
 
-## Features
+## Notes
 
 1. Continuous low-amplitude white noise on a WASAPI shared-mode stream, to prevent
    DAC auto-mute/sleep during silence
 2. Runs quietly in the system tray, with a status line and Exit option. No console
    window or taskbar clutter
-3. Requires .NET 10.0. Windows-only for now (uses WASAPI directly via NAudio)
+3. **Requires .NET 10.0.** Windows-only for now (uses WASAPI directly via NAudio)
 
 ## Usage
 
 Right-click the tray icon for current status or to exit. It will automatically
-target the default audio device set on Windows.
+target the default audio device set on Windows. White noise will dynamically resume
+and stop playing, depending on the device state as shown below.
+
+![Device on streaming mode](images/streaming.png)
+
+![Device on busy state (in exclusive mode, or any other reason as to why device is inaccessible)](images/busy.png)
 
 ## Build
 
