@@ -30,17 +30,36 @@ class KeepAliveService
     const int RetryMilliseconds = 300;
 
     private volatile bool _running = true;
+    private volatile bool _paused;
+    private readonly AutoResetEvent _stateChanged = new AutoResetEvent(false);
     private volatile string _status = "starting...";
     public string Status => _status;
 
     public event Action<string>? StatusChanged;
 
-    public void Stop() => _running = false;
+    public void Stop()
+    {
+        _running = false;
+        _stateChanged.Set();
+    }
+
+    public void SetPaused(bool paused)
+    {
+        _paused = paused;
+        _stateChanged.Set();
+    }
 
     public void Run()
     {
         while (_running)
         {
+            if (_paused)
+            {
+                SetStatus("paused");
+                _stateChanged.WaitOne();
+                continue;
+            }
+
             try
             {
                 RunOnce();
@@ -49,7 +68,8 @@ class KeepAliveService
             {
                 SetStatus(DescribeException(ex));
             }
-            Thread.Sleep(RetryMilliseconds);
+            if (_running && !_paused)
+                _stateChanged.WaitOne(RetryMilliseconds);
         }
     }
 
@@ -80,7 +100,7 @@ class KeepAliveService
 
         using var wasapi = new WasapiOut(device, AudioClientShareMode.Shared, true, 50);
 
-        var stopSignal = new ManualResetEventSlim(false);
+        using var stopSignal = new ManualResetEventSlim(false);
         Exception? failure = null;
 
         wasapi.PlaybackStopped += (s, e) =>
@@ -90,18 +110,23 @@ class KeepAliveService
         };
 
         wasapi.Init(noise);
+        if (!_running || _paused)
+            return;
+
         wasapi.Play();
         SetStatus($"streaming: {device.FriendlyName}");
 
-        bool signaled = stopSignal.Wait(TimeSpan.FromSeconds(RefreshSeconds));
+        int signaled = WaitHandle.WaitAny(
+            new WaitHandle[] { stopSignal.WaitHandle, _stateChanged },
+            TimeSpan.FromSeconds(RefreshSeconds));
 
-        if (!_running)
+        if (!_running || _paused)
         {
             wasapi.Stop();
             return;
         }
 
-        if (signaled)
+        if (signaled == 0)
         {
             SetStatus(failure != null ? $"rebuilding ({DescribeException(failure)})" : "rebuilding");
         }
@@ -130,11 +155,13 @@ static class TrayApp
         };
 
         var statusItem = new ToolStripMenuItem("starting...") { Enabled = false };
+        var pauseItem = new ToolStripMenuItem("Pause streaming");
         var exitItem = new ToolStripMenuItem("Exit");
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(pauseItem);
         menu.Items.Add(exitItem);
         trayIcon.ContextMenuStrip = menu;
 
@@ -153,6 +180,14 @@ static class TrayApp
                 statusItem.Text = status;
                 trayIcon.Text = Truncate($"DAC keep-alive: {status}", 63);
             }
+        };
+
+        pauseItem.Click += (s, e) =>
+        {
+            bool paused = !pauseItem.Checked;
+            pauseItem.Checked = paused;
+            pauseItem.Text = paused ? "Resume streaming" : "Pause streaming";
+            service.SetPaused(paused);
         };
 
         exitItem.Click += (s, e) =>
